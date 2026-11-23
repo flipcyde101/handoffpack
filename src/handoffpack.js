@@ -3,6 +3,69 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const VALID_TARGETS = ['codex', 'antigravity', 'claude'];
+export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
+
+const FULL_GIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+const TIMED_COMMAND_RUNNER = `
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const start = Date.now();
+let stdout = '';
+let stderr = '';
+let timedOut = false;
+let spawnError = null;
+const child = spawn(payload.cmd, {
+  cwd: payload.cwd,
+  shell: true,
+  stdio: ['ignore', 'pipe', 'pipe'],
+  detached: process.platform !== 'win32',
+  windowsHide: true,
+});
+child.stdout.setEncoding('utf8');
+child.stderr.setEncoding('utf8');
+child.stdout.on('data', (chunk) => { stdout += chunk; });
+child.stderr.on('data', (chunk) => { stderr += chunk; });
+function terminateTree() {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      // Fallback to direct kill below
+    }
+  }
+  try { child.kill('SIGKILL'); } catch {}
+}
+const timer = setTimeout(() => {
+  timedOut = true;
+  terminateTree();
+}, payload.timeoutMs);
+child.on('error', (err) => {
+  spawnError = err.message;
+});
+child.on('close', (code, signal) => {
+  clearTimeout(timer);
+  const result = {
+    exitCode: typeof code === 'number' ? code : 1,
+    signal: signal || null,
+    timedOut,
+    durationMs: Date.now() - start,
+    stdout,
+    stderr,
+    error: timedOut
+      ? 'Command timed out after ' + payload.timeoutMs + 'ms'
+      : spawnError,
+  };
+  process.stdout.write(JSON.stringify(result));
+});
+`;
 
 const TARGET_PROFILES = {
   codex: {
@@ -338,48 +401,164 @@ export function buildHandoffPack(options = {}) {
   return pack;
 }
 
+function normalizeExpectSha(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `Invalid --expect-sha "${String(raw)}". Expected a full 40- or 64-character hexadecimal Git commit SHA.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!FULL_GIT_SHA_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid --expect-sha "${raw}". Expected a full 40- or 64-character hexadecimal Git commit SHA.`,
+    );
+  }
+  return trimmed.toLowerCase();
+}
+
+function normalizeTimeoutMs(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_VERIFY_TIMEOUT_MS;
+  let parsed;
+  if (typeof raw === 'number') {
+    parsed = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(
+        `Invalid --timeout-ms "${raw}". Expected a positive integer in milliseconds.`,
+      );
+    }
+    parsed = Number(trimmed);
+  } else {
+    throw new Error(
+      `Invalid --timeout-ms "${String(raw)}". Expected a positive integer in milliseconds.`,
+    );
+  }
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid --timeout-ms "${raw}". Expected a positive integer in milliseconds.`,
+    );
+  }
+  return parsed;
+}
+
+function runBoundedShellCommand(cmd, cwd, timeoutMs) {
+  const start = Date.now();
+  const wrapper = spawnSync(process.execPath, ['-e', TIMED_COMMAND_RUNNER], {
+    input: JSON.stringify({ cmd, cwd, timeoutMs }),
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: timeoutMs + 10_000,
+    windowsHide: true,
+  });
+
+  if (wrapper.status === 0 && wrapper.stdout) {
+    try {
+      const parsed = JSON.parse(wrapper.stdout);
+      const timedOut = Boolean(parsed.timedOut);
+      const exitCode = typeof parsed.exitCode === 'number' ? parsed.exitCode : 1;
+      const passed = !timedOut && !parsed.error && exitCode === 0;
+      const result = {
+        command: cmd,
+        exitCode,
+        signal: parsed.signal || null,
+        timedOut,
+        timeoutMs,
+        passed,
+        durationMs: parsed.durationMs ?? Date.now() - start,
+        stdout: (parsed.stdout || '').replace(/\r\n/g, '\n').trimEnd(),
+        stderr: (parsed.stderr || '').replace(/\r\n/g, '\n').trimEnd(),
+      };
+      if (parsed.error) {
+        result.error = parsed.error;
+      }
+      return result;
+    } catch {
+      // Fall through to wrapper error handling below
+    }
+  }
+
+  const timedOut = wrapper.error?.code === 'ETIMEDOUT';
+  const result = {
+    command: cmd,
+    exitCode: wrapper.status ?? 1,
+    signal: wrapper.signal || null,
+    timedOut,
+    timeoutMs,
+    passed: false,
+    durationMs: Date.now() - start,
+    stdout: '',
+    stderr: (wrapper.stderr || '').replace(/\r\n/g, '\n').trimEnd(),
+    error: timedOut
+      ? `Command timed out after ${timeoutMs}ms`
+      : wrapper.error?.message || 'Verification command runner failed',
+  };
+  return result;
+}
+
 export function verifyHandoffRepo(options = {}) {
   const repoDir = options.repoDir || process.cwd();
   const expectClean = Boolean(options.expectClean);
-  const cmd = options.cmd ? options.cmd.trim() : null;
+  const expectSha = normalizeExpectSha(options.expectSha);
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
 
-  const repo = inspectGitRepo(repoDir);
-  const cleanPassed = expectClean ? repo.clean : true;
-
-  let commandResult = null;
-  if (cmd) {
-    const start = Date.now();
-    const res = spawnSync(cmd, {
-      cwd: repo.repoDir,
-      shell: true,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    const durationMs = Date.now() - start;
-    const exitCode = res.status ?? 1;
-    commandResult = {
-      command: cmd,
-      exitCode,
-      passed: exitCode === 0,
-      durationMs,
-      stdout: (res.stdout || '').replace(/\r\n/g, '\n').trimEnd(),
-      stderr: (res.stderr || '').replace(/\r\n/g, '\n').trimEnd(),
-    };
+  let cmd = null;
+  if (options.cmd !== undefined && options.cmd !== null) {
+    cmd = String(options.cmd).trim();
+    if (!cmd) {
+      throw new Error('Invalid --cmd: verification command cannot be empty.');
+    }
   }
 
-  const ok = cleanPassed && (!commandResult || commandResult.passed);
+  const initialRepo = inspectGitRepo(repoDir);
+  const initialShaPassed = expectSha
+    ? initialRepo.headSha !== 'unborn' && initialRepo.headSha.toLowerCase() === expectSha
+    : true;
+
+  let commandResult = null;
+  let commandSkipped = false;
+  if (cmd) {
+    if (!initialShaPassed) {
+      commandSkipped = true;
+    } else {
+      commandResult = runBoundedShellCommand(cmd, initialRepo.repoDir, timeoutMs);
+    }
+  }
+
+  const finalRepo = commandResult ? inspectGitRepo(repoDir) : initialRepo;
+  const finalShaPassed = expectSha
+    ? finalRepo.headSha !== 'unborn' && finalRepo.headSha.toLowerCase() === expectSha
+    : true;
+  const shaPassed = initialShaPassed && finalShaPassed;
+  const cleanBefore = initialRepo.clean;
+  const cleanAfter = finalRepo.clean;
+  const cleanPassed = expectClean ? cleanBefore && cleanAfter : true;
+
+  const ok =
+    shaPassed &&
+    cleanPassed &&
+    !commandSkipped &&
+    (!commandResult || commandResult.passed);
 
   return {
     ok,
-    repoDir: repo.repoDir,
-    branch: repo.branch,
-    headSha: repo.headSha,
+    repoDir: finalRepo.repoDir,
+    branch: finalRepo.branch,
+    headSha: finalRepo.headSha,
+    initialHeadSha: initialRepo.headSha,
+    headShaChanged: initialRepo.headSha !== finalRepo.headSha,
+    expectSha,
+    shaPassed,
     expectClean,
-    clean: repo.clean,
+    clean: finalRepo.clean,
+    cleanBefore,
+    cleanAfter,
     cleanPassed,
-    modifiedFiles: repo.modifiedFiles,
-    statusShort: repo.statusShort,
+    modifiedFiles: finalRepo.modifiedFiles,
+    statusShort: finalRepo.statusShort,
+    timeoutMs,
+    commandSkipped,
     commandResult,
   };
 }

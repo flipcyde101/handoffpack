@@ -192,6 +192,147 @@ test('verify checks --expect-clean pass/fail and executes --cmd verification', a
   assert.equal(failCmdReport.commandResult.exitCode, 2);
 });
 
+test('verify compares exact --expect-sha and rejects mismatched, shifted, or non-exact revisions', async (t) => {
+  const repoDir = createTempGitRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const headSha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  // 1. Exact matching SHA passes
+  const matchLogs = [];
+  const matchExit = await runCli(
+    ['verify', repoDir, '--expect-sha', headSha, '--expect-clean', '--json'],
+    { stdout: (m) => matchLogs.push(m) },
+  );
+  assert.equal(matchExit, 0);
+  const matchReport = JSON.parse(matchLogs.join('\n'));
+  assert.equal(matchReport.ok, true);
+  assert.equal(matchReport.expectSha, headSha);
+  assert.equal(matchReport.shaPassed, true);
+  assert.equal(matchReport.headShaChanged, false);
+
+  // 2. Mismatched full 40-char SHA fails and skips --cmd execution
+  const markerPath = path.join(repoDir, 'should-not-run.tmp');
+  const mismatchLogs = [];
+  const mismatchExit = await runCli(
+    [
+      'verify',
+      repoDir,
+      '--expect-sha',
+      '0'.repeat(40),
+      '--cmd',
+      `node -e "require('node:fs').writeFileSync('should-not-run.tmp', 'ran')"`,
+      '--json',
+    ],
+    { stdout: (m) => mismatchLogs.push(m) },
+  );
+  assert.equal(mismatchExit, 1);
+  const mismatchReport = JSON.parse(mismatchLogs.join('\n'));
+  assert.equal(mismatchReport.ok, false);
+  assert.equal(mismatchReport.shaPassed, false);
+  assert.equal(mismatchReport.commandResult, null);
+  assert.equal(mismatchReport.commandSkipped, true);
+  assert.equal(fs.existsSync(markerPath), false);
+
+  // 3. Short prefix SHA and symbolic refs are rejected cleanly
+  for (const badSha of [headSha.slice(0, 7), 'HEAD', 'main']) {
+    const errs = [];
+    const badExit = await runCli(['verify', repoDir, '--expect-sha', badSha], {
+      stderr: (m) => errs.push(m),
+    });
+    assert.equal(badExit, 1);
+    assert.match(errs.join('\n'), /Invalid --expect-sha/);
+  }
+
+  // 4. Command that advances HEAD fails post-command exact SHA check
+  const shiftReport = verifyHandoffRepo({
+    repoDir,
+    expectSha: headSha,
+    cmd: 'git commit --allow-empty -m "chore: shift head"',
+  });
+  assert.equal(shiftReport.ok, false);
+  assert.equal(shiftReport.shaPassed, false);
+  assert.equal(shiftReport.headShaChanged, true);
+  assert.equal(shiftReport.initialHeadSha, headSha);
+  assert.notEqual(shiftReport.headSha, headSha);
+});
+
+test('verify enforces bounded --cmd runtime via --timeout-ms and rechecks cleanliness after command', async (t) => {
+  const repoDir = createTempGitRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  // 1. Default timeout is bounded even when omitted
+  const defaultReport = verifyHandoffRepo({
+    repoDir,
+    cmd: 'node -e "console.log(1)"',
+  });
+  assert.equal(defaultReport.ok, true);
+  assert.ok(Number.isInteger(defaultReport.timeoutMs) && defaultReport.timeoutMs > 0);
+  assert.equal(defaultReport.commandResult.timedOut, false);
+
+  // 2. Slow command exceeds --timeout-ms and fails promptly
+  const timeoutLogs = [];
+  const start = Date.now();
+  const timeoutExit = await runCli(
+    [
+      'verify',
+      repoDir,
+      '--timeout-ms',
+      '250',
+      '--cmd',
+      'node -e "setTimeout(() => console.log(1), 5000)"',
+      '--json',
+    ],
+    { stdout: (m) => timeoutLogs.push(m) },
+  );
+  const elapsedMs = Date.now() - start;
+  assert.equal(timeoutExit, 1);
+  assert.ok(elapsedMs < 3500, `Expected bounded timeout, elapsed ${elapsedMs}ms`);
+  const timeoutReport = JSON.parse(timeoutLogs.join('\n'));
+  assert.equal(timeoutReport.ok, false);
+  assert.equal(timeoutReport.commandResult.passed, false);
+  assert.equal(timeoutReport.commandResult.timedOut, true);
+  assert.equal(timeoutReport.commandResult.timeoutMs, 250);
+
+  // 3. Invalid --timeout-ms values fail cleanly
+  for (const args of [
+    ['verify', repoDir, '--timeout-ms', '0'],
+    ['verify', repoDir, '--timeout-ms=-50'],
+    ['verify', repoDir, '--timeout-ms', 'abc'],
+  ]) {
+    const errs = [];
+    const badExit = await runCli(args, {
+      stderr: (m) => errs.push(m),
+    });
+    assert.equal(badExit, 1);
+    assert.match(errs.join('\n'), /Invalid --timeout-ms/);
+  }
+  assert.throws(() => verifyHandoffRepo({ repoDir, timeoutMs: -50 }), /Invalid --timeout-ms/);
+
+  // 4. Clean repo dirtied by --cmd fails --expect-clean on post-command recheck
+  const dirtyAfterLogs = [];
+  const dirtyAfterExit = await runCli(
+    [
+      'verify',
+      repoDir,
+      '--expect-clean',
+      '--cmd',
+      `node -e "require('node:fs').writeFileSync('post-cmd-artifact.tmp', 'dirty\\n')"`,
+      '--json',
+    ],
+    { stdout: (m) => dirtyAfterLogs.push(m) },
+  );
+  assert.equal(dirtyAfterExit, 1);
+  const dirtyAfterReport = JSON.parse(dirtyAfterLogs.join('\n'));
+  assert.equal(dirtyAfterReport.ok, false);
+  assert.equal(dirtyAfterReport.commandResult.passed, true);
+  assert.equal(dirtyAfterReport.cleanBefore, true);
+  assert.equal(dirtyAfterReport.cleanAfter, false);
+  assert.equal(dirtyAfterReport.clean, false);
+  assert.equal(dirtyAfterReport.cleanPassed, false);
+  assert.ok(dirtyAfterReport.modifiedFiles.includes('post-cmd-artifact.tmp'));
+});
+
 test('repository contains zero U+2014 em dashes across all tracked files', () => {
   const offenders = [];
 

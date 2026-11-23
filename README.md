@@ -5,7 +5,7 @@ Zero-dependency Node 24 ESM CLI to build structured Git repository handoff promp
 ## Features
 
 - **`handoffpack build`**: Inspects a Git repository (`branch`, `HEAD` SHA, recent commits, `git status --short`, `git diff --stat`, modified/untracked files, and `package.json` scripts) and generates a copy-paste Markdown or `--json` handoff prompt with Windows `.cmd` verification commands and workspace guardrails.
-- **`handoffpack verify`**: Checks post-handoff working tree cleanliness (`--expect-clean`) and runs a verification command (`--cmd`) inside the repository.
+- **`handoffpack verify`**: Checks exact expected Git revision (`--expect-sha`), runs a time-bounded verification command (`--cmd`, `--timeout-ms`), and independently rechecks working tree cleanliness (`--expect-clean`) after the command completes.
 
 ## Requirements
 

@@ -11,20 +11,22 @@ Generate structured Git repo handoff prompts and verify post-handoff state.
 
 Usage:
   handoffpack build [repoDir] [--target codex|antigravity|claude] [--task <text>] [--out <file>] [--json]
-  handoffpack verify [repoDir] [--expect-clean] [--cmd <testCmd>] [--json]
+  handoffpack verify [repoDir] [--expect-clean] [--expect-sha <sha>] [--cmd <testCmd>] [--timeout-ms <ms>] [--json]
   handoffpack --help | --version
 
 Commands:
   build    Inspect a Git repository and emit a copy-paste Markdown (or JSON)
            handoff pack with Windows .cmd verification commands and guardrails.
-  verify   Verify post-handoff working tree cleanliness and optional test command.
+  verify   Verify post-handoff revision, working tree cleanliness, and optional test command.
 
 Options:
   --target <agent>   Target agent profile: codex (default), antigravity, claude
   --task <text>      Task summary to embed in the handoff prompt
   --out <file>       Write handoff output to file path
-  --expect-clean     Fail verify if git working tree has uncommitted/untracked files
-  --cmd <command>    Run verification shell command inside repoDir during verify
+  --expect-clean     Fail verify if git working tree has uncommitted/untracked files (before or after --cmd)
+  --expect-sha <sha> Require HEAD to match this exact full 40- or 64-character Git SHA
+  --cmd <command>    Run time-bounded verification shell command inside repoDir during verify
+  --timeout-ms <ms>  Timeout in milliseconds for --cmd (default: 120000)
   --json             Emit structured JSON output
   -h, --help         Show help
   -v, --version      Show version
@@ -33,21 +35,35 @@ Options:
 function formatVerifyHuman(report) {
   const lines = [];
   lines.push(`Verify: ${report.repoDir} (${report.branch} @ ${report.headSha.slice(0, 7)})`);
+  if (report.expectSha) {
+    lines.push(
+      `Expected SHA: ${report.expectSha} (${report.shaPassed ? 'PASS' : `FAIL, actual ${report.headSha}`})`,
+    );
+  }
   lines.push(
     `Working tree: ${report.clean ? 'CLEAN' : `DIRTY (${report.modifiedFiles.length} file(s))`}${
       report.expectClean ? (report.cleanPassed ? ' [PASS]' : ' [FAIL --expect-clean]') : ''
     }`,
   );
+  if (report.cleanBefore && !report.cleanAfter) {
+    lines.push('  Note: working tree became dirty after verification command ran.');
+  }
   if (!report.clean && report.modifiedFiles.length > 0) {
     for (const file of report.modifiedFiles) {
       lines.push(`  - ${file}`);
     }
   }
-  if (report.commandResult) {
+  if (report.commandSkipped) {
+    lines.push('Command: SKIPPED (HEAD SHA did not match --expect-sha)');
+  } else if (report.commandResult) {
     const c = report.commandResult;
-    lines.push(
-      `Command "${c.command}": ${c.passed ? 'PASS' : 'FAIL'} (exit ${c.exitCode}, ${c.durationMs}ms)`,
-    );
+    const detail = c.timedOut
+      ? `timed out after ${c.timeoutMs}ms, ${c.durationMs}ms`
+      : `exit ${c.exitCode}, ${c.durationMs}ms`;
+    lines.push(`Command "${c.command}": ${c.passed ? 'PASS' : 'FAIL'} (${detail})`);
+    if (!c.passed && c.error) {
+      lines.push(c.error);
+    }
     if (!c.passed && c.stderr) {
       lines.push(c.stderr);
     }
@@ -71,7 +87,9 @@ export async function runCli(argv, io = {}) {
         task: { type: 'string' },
         out: { type: 'string' },
         'expect-clean': { type: 'boolean', default: false },
+        'expect-sha': { type: 'string' },
         cmd: { type: 'string' },
+        'timeout-ms': { type: 'string' },
         json: { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
         version: { type: 'boolean', short: 'v', default: false },
@@ -130,7 +148,9 @@ export async function runCli(argv, io = {}) {
       const report = verifyHandoffRepo({
         repoDir,
         expectClean: values['expect-clean'],
+        expectSha: values['expect-sha'],
         cmd: values.cmd,
+        timeoutMs: values['timeout-ms'],
       });
 
       if (values.json) {
