@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildHandoffPack, verifyHandoffRepo } from './handoffpack.js';
+import { runTakeover } from './takeover.js';
 
 const pkgUrl = new URL('../package.json', import.meta.url);
 const pkg = JSON.parse(fs.readFileSync(pkgUrl, 'utf8'));
@@ -11,18 +12,21 @@ Generate structured Git repo handoff prompts and verify post-handoff state.
 
 Usage:
   handoffpack build [repoDir] [--target codex|antigravity|claude] [--task <text>] [--out <file>] [--json]
+  handoffpack takeover [repoDir] --input <file.json> [--json]
   handoffpack verify [repoDir] [--expect-clean] [--cmd <testCmd>] [--json]
   handoffpack --help | --version
 
 Commands:
   build    Inspect a Git repository and emit a copy-paste Markdown (or JSON)
            handoff pack with Windows .cmd verification commands and guardrails.
+  takeover Review a proposed handoff against the local checkout without starting work.
   verify   Verify post-handoff working tree cleanliness and optional test command.
 
 Options:
   --target <agent>   Target agent profile: codex (default), antigravity, claude
   --task <text>      Task summary to embed in the handoff prompt
   --out <file>       Write handoff output to file path
+  --input <file>     Read a v1 takeover summary from a local JSON file
   --expect-clean     Fail verify if git working tree has uncommitted/untracked files
   --cmd <command>    Run verification shell command inside repoDir during verify
   --json             Emit structured JSON output
@@ -59,6 +63,14 @@ function formatVerifyHuman(report) {
 export async function runCli(argv, io = {}) {
   const stdout = io.stdout || ((msg) => process.stdout.write(`${msg}\n`));
   const stderr = io.stderr || ((msg) => process.stderr.write(`${msg}\n`));
+
+  if (argv[0] === 'takeover') {
+    if (argv.length === 2 && ['--help', '-h'].includes(argv[1])) {
+      stdout(HELP_TEXT.trimEnd());
+      return 0;
+    }
+    return runTakeover(argv.slice(1), { stdout, stderr });
+  }
 
   let parsed;
   try {

@@ -4,6 +4,7 @@ import path from 'node:path';
 const PATH_LIMIT = 20;
 const PATH_LENGTH = 240;
 export const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+export class GitReadError extends Error {}
 
 function gitReader(repoDir) {
   // Keep inherited repository selectors, trace files and command overrides out of the read.
@@ -30,7 +31,7 @@ function gitReader(repoDir) {
     });
     const noFilters = args[0] === 'config' && result.status === 1 && !result.stdout;
     if (result.error || result.stderr || (result.status !== 0 && !noFilters)) {
-      throw new Error('Cannot inspect this checkout reliably. Check Git, HEAD and the working tree.');
+      throw new GitReadError('Cannot inspect this checkout reliably. Check Git, HEAD and the working tree.');
     }
     return result.stdout;
   }
@@ -40,7 +41,7 @@ function gitReader(repoDir) {
   const filters = new Set(keys.split('\0').filter(Boolean).map(key => key.slice(7, key.lastIndexOf('.'))));
   for (const name of filters) {
     if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(name)) {
-      throw new Error('Cannot disable a configured Git filter safely.');
+      throw new GitReadError('Cannot disable a configured Git filter safely.');
     }
     base.push(
       '-c', `filter.${name}.clean=`,
@@ -84,14 +85,14 @@ export function observeCheckout(repoDir) {
   // Do not recurse into other repositories or claim that hidden edits were checked.
   const index = read('ls-files', '-v', '--stage', '-z', '--full-name', '--', ':/');
   if (/(?:^|\0)(?:[a-zS] |. 160000 )/.test(index)) {
-    throw new Error('Inspect submodules, skipped files or assume-unchanged entries separately.');
+    throw new GitReadError('Inspect submodules, skipped files or assume-unchanged entries separately.');
   }
   const raw = read(
     'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all',
     '--ignore-submodules=dirty',
   );
   if (!OBJECT_ID.test(head) || !OBJECT_ID.test(tree) || revision() !== before) {
-    throw new Error('HEAD changed during inspection. Recheck the source and retry.');
+    throw new GitReadError('HEAD changed during inspection. Recheck the source and retry.');
   }
   return { head, tree, ...changes(raw) };
 }
